@@ -1,0 +1,23 @@
+# 文本自动规范化换行
+* text=auto
+
+# 脚本在 Windows 下常见换行
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# Shell 脚本使用 LF
+*.sh text eol=lf
+
+# 使用 Git LFS 跟踪大文件（视频/音频等）
+*.mp4 filter=lfs diff=lfs merge=lfs -text
+*.mov filter=lfs diff=lfs merge=lfs -text
+*.webm filter=lfs diff=lfs merge=lfs -text
+*.avi filter=lfs diff=lfs merge=lfs -text
+*.mkv filter=lfs diff=lfs merge=lfs -text
+
+*.wav filter=lfs diff=lfs merge=lfs -text
+*.mp3 filter=lfs diff=lfs merge=lfs -text
+*.flac filter=lfs diff=lfs merge=lfs -text
+*.m4a filter=lfs diff=lfs merge=lfs -text
+
+
