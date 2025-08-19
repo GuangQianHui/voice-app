@@ -1,4 +1,40 @@
 @layer utilities {
+  /* 统一主题色变量（非遗主题） */
+  :root {
+    --primary: #8B4513;         /* 棕褐主色 */
+    --primary-600: #7a3f11;     /* 深一阶 */
+    --primary-700: #6f3610;     /* 按钮悬停 */
+    --gold: #DEB887;            /* 金色点缀（按钮/标签） */
+    --beige-50: #FFF8E7;        /* 浅米色背景（信息块） */
+    --beige-200: #EAD9BE;       /* 浅米色边框 */
+  }
+
+  /* 统一 primary 实用类（兼容现有 text-primary / bg-primary 用法） */
+  .text-primary { color: var(--primary) !important; }
+  .border-primary { border-color: var(--primary) !important; }
+  .bg-primary { background-color: var(--primary) !important; }
+  .bg-primary-600 { background-color: var(--primary-600) !important; }
+  .bg-primary-700 { background-color: var(--primary-700) !important; }
+  .bg-gold { background-color: var(--gold) !important; }
+
+  /* 统一按钮悬停（结合现有 btn-hover 与 bg-primary）*/
+  .btn-hover.bg-primary:hover { background-color: var(--primary-700) !important; }
+  .btn-hover.bg-gold:hover { filter: brightness(0.95) !important; }
+  .btn-hover.text-primary:hover { color: var(--primary-700) !important; }
+
+  /* 信息提示块（替换蓝色系，保持与页面米金棕协调） */
+  .heritage-info { background-color: var(--beige-50) !important; border: 1px solid var(--beige-200) !important; color: var(--primary) !important; }
+  .heritage-info a { color: var(--primary) !important; text-decoration: underline; }
+
+  /* 进度条主色统一 */
+  .progress-bar.bg-primary { background-color: var(--primary) !important; }
+
+  /* 结果状态块统一（成功/失败） */
+  .heritage-success { background-color: #F3FAF7 !important; border: 1px solid #C6F6D5 !important; color: #065F46 !important; }
+  .heritage-error { background-color: #FEF2F2 !important; border: 1px solid #FECACA !important; color: #991B1B !important; }
+
+  /* 次要浅背景统一（用于面板/对话框） */
+  .heritage-surface { background: linear-gradient(135deg, #ffffff, #faf7f2) !important; border: 1px solid #eae2d6 !important; }
   /* 基础样式 */
   .content-auto {
     content-visibility: auto;

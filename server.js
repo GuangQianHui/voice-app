@@ -7,6 +7,7 @@ const http = require('http');
 const socketIo = require('socket.io');
 const fs = require('fs');
 const { promises: fsPromises } = require('fs');
+const { createProxyMiddleware } = require('http-proxy-middleware');
 
 const app = express();
 const server = http.createServer(app);
@@ -25,16 +26,123 @@ app.use(bodyParser.urlencoded({ extended: true }));
 // 静态文件服务 - 修复路径问题
 app.use(express.static(path.join(__dirname)));
 
-// 添加专门的静态文件路由，处理uploads和resources目录
+// 添加专门的静态文件路由，处理uploads目录
 app.use('/uploads', express.static(path.join(__dirname, 'uploads')));
-app.use('/resources', express.static(path.join(__dirname, 'resources')));
 
-// 添加更详细的静态文件路由，确保所有子目录都能正确访问
-app.use('/resources/images', express.static(path.join(__dirname, 'resources', 'images')));
-app.use('/resources/videos', express.static(path.join(__dirname, 'resources', 'videos')));
-app.use('/resources/audio', express.static(path.join(__dirname, 'resources', 'audio')));
-app.use('/resources/documents', express.static(path.join(__dirname, 'resources', 'documents')));
-app.use('/resources/knowledge', express.static(path.join(__dirname, 'resources', 'knowledge')));
+// 资源服务器代理：将资源相关请求转发到独立资源服务器(端口3001)
+const RESOURCE_SERVER_URL = process.env.RESOURCE_SERVER_URL || 'http://localhost:3001';
+
+// 兼容统计接口命名差异：/api/resources/statistics -> /api/resources/stats
+// 注意：这个路由需要在通用代理之后定义，避免冲突
+
+// 手动代理 /api/resources/* 到资源服务器
+app.use('/api/resources', async (req, res, next) => {
+    try {
+        const target = `${RESOURCE_SERVER_URL}${req.originalUrl}`;
+        console.log(`代理API请求: ${req.method} ${req.originalUrl} -> ${target}`);
+        
+        const options = {
+            method: req.method,
+            headers: { ...req.headers }
+        };
+        
+        // 移除可能导致问题的头部
+        delete options.headers.host;
+        delete options.headers.connection;
+        
+        // 处理请求体
+        if (req.method !== 'GET' && req.method !== 'HEAD') {
+            if (req.headers['content-type'] && req.headers['content-type'].includes('multipart/form-data')) {
+                // 对于 multipart/form-data，直接转发原始请求
+                console.log('处理 multipart/form-data 请求');
+                options.body = req;
+                options.duplex = 'half';
+            } else {
+                // 对于其他类型，序列化请求体
+                options.body = JSON.stringify(req.body || {});
+                options.headers['content-type'] = 'application/json';
+            }
+        }
+        
+        const response = await fetch(target, options);
+        const contentType = response.headers.get('content-type') || 'application/json';
+        
+        res.status(response.status);
+        res.setHeader('content-type', contentType);
+        
+        if (contentType.includes('application/json')) {
+            const data = await response.json();
+            return res.json(data);
+        } else {
+            // 对于非JSON响应，使用流式传输
+            response.body.pipe(res);
+        }
+    } catch (error) {
+        console.error('API代理失败:', error);
+        res.status(502).json({ 
+            success: false, 
+            error: '资源服务器连接失败',
+            details: error.message 
+        });
+    }
+});
+
+// 代理静态资源 /resources/* 到资源服务器，保证媒体文件可访问
+app.use('/resources', async (req, res, next) => {
+    try {
+        // 确保URL正确编码
+        const encodedUrl = encodeURI(req.originalUrl);
+        const target = `${RESOURCE_SERVER_URL}${encodedUrl}`;
+        console.log(`代理静态资源: ${req.originalUrl} -> ${target}`);
+        
+        const r = await fetch(target, {
+            method: 'GET',
+            headers: {
+                'Accept': '*/*',
+                'User-Agent': 'Resource-Proxy/1.0'
+            }
+        });
+        
+        if (!r.ok) {
+            console.error(`静态资源代理失败: ${r.status} ${r.statusText} - ${target}`);
+            return res.status(r.status).end(`静态资源代理失败: ${r.statusText}`);
+        }
+        
+        // 设置响应头
+        const contentType = r.headers.get('content-type') || 'application/octet-stream';
+        const contentLength = r.headers.get('content-length');
+        const etag = r.headers.get('etag');
+        const lastModified = r.headers.get('last-modified');
+        
+        res.status(r.status);
+        res.setHeader('content-type', contentType);
+        if (contentLength) {
+            res.setHeader('content-length', contentLength);
+        }
+        if (etag) {
+            res.setHeader('etag', etag);
+        }
+        if (lastModified) {
+            res.setHeader('last-modified', lastModified);
+        }
+        
+        // 添加CORS头
+        res.setHeader('Access-Control-Allow-Origin', '*');
+        res.setHeader('Access-Control-Allow-Methods', 'GET, HEAD, OPTIONS');
+        res.setHeader('Access-Control-Allow-Headers', 'Range, If-Range, If-Modified-Since, If-None-Match');
+        
+        // 使用更安全的方式传输数据
+        const arrayBuffer = await r.arrayBuffer();
+        const buffer = Buffer.from(arrayBuffer);
+        res.send(buffer);
+        
+        console.log(`静态资源代理成功: ${req.originalUrl} (${buffer.length} bytes)`);
+        
+    } catch (e) {
+        console.error('静态资源代理失败:', e);
+        return res.status(502).end('静态资源代理失败');
+    }
+});
 
 // 添加文件存在性检查的中间件
 app.use('/uploads/*', (req, res, next) => {
@@ -42,7 +150,7 @@ app.use('/uploads/*', (req, res, next) => {
     if (!fs.existsSync(filePath)) {
         console.warn(`文件不存在: ${filePath}`);
         // 尝试在resources目录中查找
-        const resourcePath = path.join(__dirname, 'resources', req.params[0]);
+        const resourcePath = path.join(__dirname, 'resources-server', 'resources', req.params[0]);
         if (fs.existsSync(resourcePath)) {
             console.log(`在resources目录中找到文件: ${resourcePath}`);
             req.url = `/resources/${req.params[0]}`;
@@ -51,10 +159,10 @@ app.use('/uploads/*', (req, res, next) => {
     next();
 });
 
-// 文件上传配置
+// 文件上传配置 - 所有媒体文件统一保存到资源服务器
 const storage = multer.diskStorage({
     destination: function (req, file, cb) {
-        // 根据文件类型决定存储目录
+        // 所有媒体文件都保存到资源服务器的临时目录，然后通过API传输
         let uploadDir = 'uploads/';
         
         // 检查文件类型
@@ -62,17 +170,7 @@ const storage = multer.diskStorage({
         const fileName = file.originalname || '';
         const fileExtension = fileName.split('.').pop().toLowerCase();
         
-        if (fileType.startsWith('image/') || ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg'].includes(fileExtension)) {
-            uploadDir = 'resources/images/';
-        } else if (fileType.startsWith('video/') || ['mp4', 'avi', 'mov', 'wmv', 'flv', 'mkv', 'webm'].includes(fileExtension)) {
-            uploadDir = 'resources/videos/';
-        } else if (fileType.startsWith('audio/') || ['mp3', 'wav', 'ogg', 'aac', 'flac', 'm4a'].includes(fileExtension)) {
-            uploadDir = 'resources/audio/';
-        } else if (['pdf', 'doc', 'docx', 'txt', 'rtf', 'odt'].includes(fileExtension)) {
-            uploadDir = 'resources/documents/';
-        }
-        
-        // 确保目录存在
+        // 确保临时上传目录存在
         if (!fs.existsSync(uploadDir)) {
             fs.mkdirSync(uploadDir, { recursive: true });
         }
@@ -102,15 +200,9 @@ const upload = multer({ storage: storage });
 
 // 创建上传目录
 
-// 创建必要的目录
+// 创建必要的目录 - 只保留临时上传目录
 const directories = [
-    'uploads', 
-    'resources', 
-    'resources/knowledge', 
-    'resources/images', 
-    'resources/videos', 
-    'resources/audio', 
-    'resources/documents'
+    'uploads'
 ];
 directories.forEach(dir => {
     if (!fs.existsSync(dir)) {
@@ -159,48 +251,75 @@ app.post('/api/speech/synthesize', (req, res) => {
     });
 });
 
-// 4. 文件上传API
-app.post('/api/upload', upload.single('file'), (req, res) => {
+// 4. 文件上传API - 直接保存到资源服务器目录
+app.post('/api/upload', upload.single('file'), async (req, res) => {
     if (!req.file) {
         return res.status(400).json({ error: '没有文件上传' });
     }
     
-    // 根据文件类型确定URL路径
-    const fileType = req.file.mimetype || '';
-    const fileName = req.file.originalname || '';
-    const fileExtension = fileName.split('.').pop().toLowerCase();
-    
-    let urlSubDir = 'images/';
-    if (fileType.startsWith('video/') || ['mp4', 'avi', 'mov', 'wmv', 'flv', 'mkv', 'webm'].includes(fileExtension)) {
-        urlSubDir = 'videos/';
-    } else if (fileType.startsWith('audio/') || ['mp3', 'wav', 'ogg', 'aac', 'flac', 'm4a'].includes(fileExtension)) {
-        urlSubDir = 'audio/';
-    } else if (['pdf', 'doc', 'docx', 'txt', 'rtf', 'odt'].includes(fileExtension)) {
-        urlSubDir = 'documents/';
+    try {
+        // 根据文件类型确定目标目录
+        const fileType = req.file.mimetype || '';
+        const fileName = req.file.originalname || '';
+        const fileExtension = fileName.split('.').pop().toLowerCase();
+        
+        let targetSubDir = 'documents/';
+        if (fileType.startsWith('image/') || ['jpg', 'jpeg', 'png', 'gif', 'webp', 'bmp', 'svg'].includes(fileExtension)) {
+            targetSubDir = 'images/';
+        } else if (fileType.startsWith('video/') || ['mp4', 'avi', 'mov', 'wmv', 'flv', 'mkv', 'webm'].includes(fileExtension)) {
+            targetSubDir = 'videos/';
+        } else if (fileType.startsWith('audio/') || ['mp3', 'wav', 'ogg', 'aac', 'flac', 'm4a'].includes(fileExtension)) {
+            targetSubDir = 'audio/';
+        }
+        
+        // 确保目标目录存在
+        const targetDir = path.join(__dirname, 'resources-server', 'resources', targetSubDir);
+        if (!fs.existsSync(targetDir)) {
+            fs.mkdirSync(targetDir, { recursive: true });
+        }
+        
+        // 移动文件到资源服务器目录
+        const targetPath = path.join(targetDir, req.file.filename);
+        fs.copyFileSync(req.file.path, targetPath);
+        
+        // 删除临时文件
+        fs.unlinkSync(req.file.path);
+        
+        // 生成完整的资源服务器URL
+        const urlPath = `${RESOURCE_SERVER_URL}/resources/${targetSubDir}${req.file.filename}`;
+        
+        console.log('文件已保存到资源服务器:', {
+            originalName: req.file.originalname,
+            filename: req.file.filename,
+            targetPath: targetPath,
+            urlPath: urlPath,
+            fileType: fileType,
+            fileExtension: fileExtension
+        });
+        
+        res.json({
+            success: true,
+            filename: req.file.filename,
+            originalName: req.file.originalname,
+            size: req.file.size,
+            url: urlPath,
+            type: fileType,
+            extension: fileExtension,
+            path: targetPath
+        });
+    } catch (error) {
+        console.error('文件上传失败:', error);
+        
+        // 清理临时文件
+        if (req.file && fs.existsSync(req.file.path)) {
+            fs.unlinkSync(req.file.path);
+        }
+        
+        res.status(500).json({
+            success: false,
+            error: '文件上传失败: ' + error.message
+        });
     }
-    
-    // 生成正确的URL路径
-    const urlPath = `/resources/${urlSubDir}${req.file.filename}`;
-    
-    console.log('文件上传信息:', {
-        originalName: req.file.originalname,
-        filename: req.file.filename,
-        path: req.file.path,
-        urlPath: urlPath,
-        fileType: fileType,
-        fileExtension: fileExtension
-    });
-    
-    res.json({
-        success: true,
-        filename: req.file.filename,
-        originalName: req.file.originalname,
-        size: req.file.size,
-        url: urlPath,
-        type: fileType,
-        extension: fileExtension,
-        path: req.file.path // 添加实际路径用于调试
-    });
 });
 
 // 5. 媒体扫描API
@@ -243,7 +362,7 @@ app.get('/api/knowledge/:category', (req, res) => {
     const fs = require('fs');
     const { category } = req.params;
     
-    const knowledgePath = path.join(__dirname, 'resources', 'knowledge', category, 'data.json');
+    const knowledgePath = path.join(__dirname, 'resources-server', 'resources', 'knowledge', category, 'data.json');
     
     try {
         if (!fs.existsSync(knowledgePath)) {
@@ -334,7 +453,7 @@ function extractKeywords(message) {
 async function findResourcesByKeywords(keywords) {
     const foundResources = [];
     try {
-        const knowledgeDir = path.join(__dirname, 'resources', 'knowledge');
+        const knowledgeDir = path.join(__dirname, 'resources-server', 'resources', 'knowledge');
         if (fs.existsSync(knowledgeDir)) {
             const categories = fs.readdirSync(knowledgeDir);
             for (const category of categories) {
@@ -683,8 +802,8 @@ app.post('/api/save-resource-category', async (req, res) => {
     try {
         const { category, name, resources, lastUpdated } = req.body;
         
-        // 创建分类目录
-        const categoryDir = path.join(__dirname, 'resources', 'knowledge', category);
+        // 创建分类目录 - 修正路径到资源服务器
+        const categoryDir = path.join(__dirname, 'resources-server', 'resources', 'knowledge', category);
         if (!fs.existsSync(categoryDir)) {
             fs.mkdirSync(categoryDir, { recursive: true });
         }
@@ -718,7 +837,7 @@ app.post('/api/save-resource-category', async (req, res) => {
     }
 });
 
-// 上传文件到资源库
+// 上传文件到资源库 - 转发到资源服务器
 app.post('/api/upload-file', upload.single('file'), async (req, res) => {
     try {
         if (!req.file) {
@@ -727,55 +846,45 @@ app.post('/api/upload-file', upload.single('file'), async (req, res) => {
         
         const { category, resourceId } = req.body;
         
-        // 检查文件是否已经正确保存
-        if (!fs.existsSync(req.file.path)) {
-            console.error('上传的文件不存在:', req.file.path);
-            return res.status(500).json({ error: '上传的文件不存在' });
+        try {
+            // 创建FormData对象，将文件转发到资源服务器
+            const FormData = require('form-data');
+            const form = new FormData();
+            form.append('file', fs.createReadStream(req.file.path), {
+                filename: req.file.originalname,
+                contentType: req.file.mimetype
+            });
+            
+            // 添加其他参数
+            if (category) form.append('category', category);
+            if (resourceId) form.append('resourceId', resourceId);
+            
+            // 发送到资源服务器
+            const response = await fetch(`${RESOURCE_SERVER_URL}/api/upload-file`, {
+                method: 'POST',
+                body: form,
+                headers: form.getHeaders()
+            });
+            
+            if (!response.ok) {
+                throw new Error(`资源服务器响应错误: ${response.status}`);
+            }
+            
+            const result = await response.json();
+            
+            // 删除临时文件
+            fs.unlinkSync(req.file.path);
+            
+            console.log('文件已转发到资源服务器:', result);
+            
+            res.json(result);
+        } catch (error) {
+            // 清理临时文件
+            if (fs.existsSync(req.file.path)) {
+                fs.unlinkSync(req.file.path);
+            }
+            throw error;
         }
-        
-        // 根据文件类型确定URL路径
-        const fileType = req.file.mimetype || '';
-        const fileName = req.file.originalname || '';
-        const fileExtension = fileName.split('.').pop().toLowerCase();
-        
-        let urlSubDir = 'images/';
-        if (fileType.startsWith('video/') || ['mp4', 'avi', 'mov', 'wmv', 'flv', 'mkv', 'webm'].includes(fileExtension)) {
-            urlSubDir = 'videos/';
-        } else if (fileType.startsWith('audio/') || ['mp3', 'wav', 'ogg', 'aac', 'flac', 'm4a'].includes(fileExtension)) {
-            urlSubDir = 'audio/';
-        } else if (['pdf', 'doc', 'docx', 'txt', 'rtf', 'odt'].includes(fileExtension)) {
-            urlSubDir = 'documents/';
-        }
-        
-        // 生成正确的URL路径
-        const urlPath = `/resources/${urlSubDir}${req.file.filename}`;
-        
-        console.log('文件上传成功:', {
-            filePath: req.file.path,
-            urlPath: urlPath,
-            filename: req.file.filename,
-            originalName: req.file.originalname,
-            size: req.file.size,
-            fileType: fileType,
-            fileExtension: fileExtension
-        });
-        
-        res.json({
-            success: true,
-            file: {
-                id: req.file.filename,
-                name: req.file.originalname,
-                type: fileType.startsWith('image/') ? 'image' : 
-                      fileType.startsWith('video/') ? 'video' : 
-                      fileType.startsWith('audio/') ? 'audio' : 'document',
-                url: urlPath,
-                size: req.file.size
-            },
-            filePath: urlPath,
-            filename: req.file.filename,
-            originalName: req.file.originalname,
-            size: req.file.size
-        });
     } catch (error) {
         console.error('文件上传失败:', error);
         res.status(500).json({ error: '文件上传失败: ' + error.message });
@@ -819,10 +928,6 @@ app.get('/api/fix-file-path', async (req, res) => {
         // 尝试在不同的目录中查找文件
         const possiblePaths = [
             path.join(__dirname, originalPath.replace(/^\//, '')),
-            path.join(__dirname, 'resources', 'images', originalPath.split('/').pop()),
-            path.join(__dirname, 'resources', 'videos', originalPath.split('/').pop()),
-            path.join(__dirname, 'resources', 'audio', originalPath.split('/').pop()),
-            path.join(__dirname, 'resources', 'documents', originalPath.split('/').pop()),
             path.join(__dirname, 'uploads', originalPath.split('/').pop())
         ];
         
@@ -830,18 +935,14 @@ app.get('/api/fix-file-path', async (req, res) => {
             if (fs.existsSync(filePath)) {
                 console.log('找到文件:', filePath);
                 
-                // 生成正确的URL路径
+                // 生成正确的URL路径 - 所有文件都应该通过资源服务器访问
                 let correctUrl = '';
-                if (filePath.includes('resources/images')) {
-                    correctUrl = `/resources/images/${path.basename(filePath)}`;
-                } else if (filePath.includes('resources/videos')) {
-                    correctUrl = `/resources/videos/${path.basename(filePath)}`;
-                } else if (filePath.includes('resources/audio')) {
-                    correctUrl = `/resources/audio/${path.basename(filePath)}`;
-                } else if (filePath.includes('resources/documents')) {
-                    correctUrl = `/resources/documents/${path.basename(filePath)}`;
-                } else {
+                if (filePath.includes('uploads')) {
+                    // 临时文件，应该通过资源服务器重新上传
                     correctUrl = `/uploads/${path.basename(filePath)}`;
+                } else {
+                    // 其他情况，保持原路径
+                    correctUrl = originalPath;
                 }
                 
                 return res.json({
@@ -871,7 +972,7 @@ app.get('/api/fix-file-path', async (req, res) => {
 // 获取资源库结构
 app.get('/api/resources/structure', async (req, res) => {
     try {
-        const resourcesDir = path.join(__dirname, 'resources');
+        const resourcesDir = path.join(__dirname, 'resources-server', 'resources');
         const structure = {};
         
         if (fs.existsSync(resourcesDir)) {
@@ -898,511 +999,13 @@ app.get('/api/resources/structure', async (req, res) => {
     }
 });
 
-// 从文件系统读取所有资源（支持分页和过滤）
-app.get('/api/resources/load-all', async (req, res) => {
-    try {
-        const { 
-            page = 1, 
-            limit = 50, 
-            category = null, 
-            search = null,
-            sortBy = 'updatedAt',
-            sortOrder = 'desc',
-            _t = null // 时间戳参数
-        } = req.query;
-        
-        console.log(`加载资源请求 - 时间戳: ${_t}, 分类: ${category}, 搜索: ${search}`);
-        
-        const knowledgeDir = path.join(__dirname, 'resources', 'knowledge');
-        const allResources = {};
-        
-        if (fs.existsSync(knowledgeDir)) {
-            const categories = fs.readdirSync(knowledgeDir);
-            
-            for (const categoryName of categories) {
-                // 如果指定了分类过滤，只加载指定分类
-                if (category && categoryName !== category) {
-                    continue;
-                }
-                
-                const categoryPath = path.join(knowledgeDir, categoryName);
-                if (fs.statSync(categoryPath).isDirectory()) {
-                    const dataFilePath = path.join(categoryPath, 'data.json');
-                    
-                    if (fs.existsSync(dataFilePath)) {
-                        try {
-                            const dataContent = await fsPromises.readFile(dataFilePath, 'utf8');
-                            const categoryData = JSON.parse(dataContent);
-                            
-                            if (categoryData.resources) {
-                                allResources[categoryName] = categoryData.resources;
-                            }
-                        } catch (readError) {
-                            console.error(`读取分类 ${categoryName} 数据失败:`, readError);
-                        }
-                    }
-                }
-            }
-        }
-        
-        // 将资源转换为数组格式，便于分页和搜索
-        let resourceArray = [];
-        for (const [cat, resources] of Object.entries(allResources)) {
-            for (const [id, resource] of Object.entries(resources)) {
-                resourceArray.push({
-                    ...resource,
-                    category: cat,
-                    id: id
-                });
-            }
-        }
-        
-        // 搜索过滤
-        if (search) {
-            const searchTerm = search.toLowerCase();
-            resourceArray = resourceArray.filter(resource => {
-                const searchableText = [
-                    resource.title || '',
-                    resource.description || '',
-                    resource.content || '',
-                    (resource.tags || []).join(' '),
-                    (resource.keywords || []).join(' ')
-                ].join(' ').toLowerCase();
-                
-                return searchableText.includes(searchTerm);
-            });
-        }
-        
-        // 排序
-        resourceArray.sort((a, b) => {
-            let aValue = a[sortBy] || '';
-            let bValue = b[sortBy] || '';
-            
-            if (sortBy === 'updatedAt' || sortBy === 'createdAt') {
-                aValue = new Date(aValue).getTime();
-                bValue = new Date(bValue).getTime();
-            }
-            
-            if (sortOrder === 'asc') {
-                return aValue > bValue ? 1 : -1;
-            } else {
-                return aValue < bValue ? 1 : -1;
-            }
-        });
-        
-        // 分页
-        const totalItems = resourceArray.length;
-        const totalPages = Math.ceil(totalItems / limit);
-        const startIndex = (page - 1) * limit;
-        const endIndex = startIndex + parseInt(limit);
-        const paginatedResources = resourceArray.slice(startIndex, endIndex);
-        
-        // 按分类重新组织数据
-        const organizedResources = {};
-        
-        console.log(`处理了 ${resourceArray.length} 个资源，分页后显示 ${paginatedResources.length} 个`);
-        paginatedResources.forEach(resource => {
-            if (!organizedResources[resource.category]) {
-                organizedResources[resource.category] = {};
-            }
-            organizedResources[resource.category][resource.id] = resource;
-        });
-        
-        res.json({
-            success: true,
-            resources: organizedResources,
-            pagination: {
-                currentPage: parseInt(page),
-                totalPages: totalPages,
-                totalItems: totalItems,
-                itemsPerPage: parseInt(limit),
-                hasNextPage: page < totalPages,
-                hasPrevPage: page > 1
-            },
-            filters: {
-                category: category,
-                search: search,
-                sortBy: sortBy,
-                sortOrder: sortOrder
-            },
-            message: `成功加载 ${Object.keys(organizedResources).length} 个分类的资源`
-        });
-    } catch (error) {
-        console.error('从文件系统加载资源失败:', error);
-        res.status(500).json({ error: '加载资源失败: ' + error.message });
-    }
-});
+// 资源相关路由已通过代理转发到独立资源服务器
 
-// 从文件系统读取特定分类的资源
-app.get('/api/resources/category/:category', async (req, res) => {
-    try {
-        const { category } = req.params;
-        const categoryPath = path.join(__dirname, 'resources', 'knowledge', category);
-        const dataFilePath = path.join(categoryPath, 'data.json');
-        
-        if (fs.existsSync(dataFilePath)) {
-            const dataContent = await fsPromises.readFile(dataFilePath, 'utf8');
-            const categoryData = JSON.parse(dataContent);
-            
-            res.json({
-                success: true,
-                category: categoryData
-            });
-        } else {
-            res.status(404).json({ error: `分类 ${category} 不存在` });
-        }
-    } catch (error) {
-        console.error(`读取分类 ${req.params.category} 失败:`, error);
-        res.status(500).json({ error: '读取分类失败: ' + error.message });
-    }
-});
+// 特定分类资源路由已通过代理转发到独立资源服务器
 
-// 获取资源统计信息
-app.get('/api/resources/statistics', async (req, res) => {
-    try {
-        const knowledgeDir = path.join(__dirname, 'resources', 'knowledge');
-        const stats = {
-            totalCategories: 0,
-            totalResources: 0,
-            totalMedia: 0,
-            totalFileSize: 0,
-            categories: {},
-            fileTypes: {}
-        };
-        
-        if (fs.existsSync(knowledgeDir)) {
-            const categories = fs.readdirSync(knowledgeDir);
-            stats.totalCategories = categories.length;
-            
-            for (const category of categories) {
-                const categoryPath = path.join(knowledgeDir, category);
-                if (fs.statSync(categoryPath).isDirectory()) {
-                    const dataFilePath = path.join(categoryPath, 'data.json');
-                    
-                    if (fs.existsSync(dataFilePath)) {
-                        try {
-                            const dataContent = await fsPromises.readFile(dataFilePath, 'utf8');
-                            const categoryData = JSON.parse(dataContent);
-                            
-                            if (categoryData.resources) {
-                                const categoryStats = {
-                                    resourceCount: Object.keys(categoryData.resources).length,
-                                    mediaCount: 0,
-                                    lastUpdated: categoryData.lastUpdated || new Date().toISOString()
-                                };
-                                
-                                stats.totalResources += categoryStats.resourceCount;
-                                stats.categories[category] = categoryStats;
-                                
-                                // 统计媒体文件
-                                for (const resource of Object.values(categoryData.resources)) {
-                                    if (resource.media && Array.isArray(resource.media)) {
-                                        categoryStats.mediaCount += resource.media.length;
-                                        stats.totalMedia += resource.media.length;
-                                        
-                                        for (const file of resource.media) {
-                                            const fileType = file.type || 'unknown';
-                                            stats.fileTypes[fileType] = (stats.fileTypes[fileType] || 0) + 1;
-                                            
-                                            // 从文件系统获取实际文件大小
-                                            try {
-                                                // 移除开头的 /resources/ 并构建正确的文件路径
-                                                const relativePath = file.url.replace(/^\/resources\//, '');
-                                                const filePath = path.join(__dirname, relativePath);
-                                                
-                                                if (fs.existsSync(filePath)) {
-                                                    const fileStats = fs.statSync(filePath);
-                                                    stats.totalFileSize += fileStats.size;
-                                                } else {
-                                                    // 如果文件不存在，使用记录的大小作为备选
-                                                    if (file.size) {
-                                                        stats.totalFileSize += file.size;
-                                                    }
-                                                }
-                                            } catch (fileError) {
-                                                console.warn(`无法获取文件大小 ${file.url}:`, fileError.message);
-                                                // 使用记录的大小作为备选
-                                                if (file.size) {
-                                                    stats.totalFileSize += file.size;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        } catch (readError) {
-                            console.error(`读取分类 ${category} 统计失败:`, readError);
-                        }
-                    }
-                }
-            }
-        }
-        
-        res.json({
-            success: true,
-            statistics: stats
-        });
-    } catch (error) {
-        console.error('获取资源统计失败:', error);
-        res.status(500).json({ error: '获取统计失败: ' + error.message });
-    }
-});
+// 资源统计路由已通过代理转发到独立资源服务器
 
-// 批量操作API
-app.post('/api/resources/batch', async (req, res) => {
-    try {
-        const { action, resources, options = {} } = req.body;
-        
-        if (!action || !resources || !Array.isArray(resources) || resources.length === 0) {
-            return res.status(400).json({ 
-                success: false, 
-                error: '缺少必要参数：action（操作类型）和resources（资源列表）' 
-            });
-        }
-        
-        const knowledgeDir = path.join(__dirname, 'resources', 'knowledge');
-        const results = {
-            success: [],
-            failed: [],
-            total: resources.length
-        };
-        
-        for (const resourceInfo of resources) {
-            const { category, id } = resourceInfo;
-            
-            if (!category || !id) {
-                results.failed.push({
-                    category,
-                    id,
-                    error: '缺少分类或ID信息'
-                });
-                continue;
-            }
-            
-            try {
-                const categoryPath = path.join(knowledgeDir, category);
-                const dataFilePath = path.join(categoryPath, 'data.json');
-                
-                if (!fs.existsSync(dataFilePath)) {
-                    results.failed.push({
-                        category,
-                        id,
-                        error: `分类 ${category} 不存在`
-                    });
-                    continue;
-                }
-                
-                const dataContent = await fsPromises.readFile(dataFilePath, 'utf8');
-                const categoryData = JSON.parse(dataContent);
-                
-                if (!categoryData.resources || !categoryData.resources[id]) {
-                    results.failed.push({
-                        category,
-                        id,
-                        error: `资源 ${id} 不存在`
-                    });
-                    continue;
-                }
-                
-                const resource = categoryData.resources[id];
-                
-                switch (action) {
-                    case 'delete':
-                        // 删除资源
-                        delete categoryData.resources[id];
-                        await fsPromises.writeFile(dataFilePath, JSON.stringify(categoryData, null, 2), 'utf8');
-                        results.success.push({ category, id, action: 'deleted' });
-                        break;
-                        
-                    case 'move':
-                        // 移动资源到新分类
-                        const targetCategory = options.targetCategory;
-                        if (!targetCategory) {
-                            results.failed.push({
-                                category,
-                                id,
-                                error: '缺少目标分类信息'
-                            });
-                            continue;
-                        }
-                        
-                        const targetCategoryPath = path.join(knowledgeDir, targetCategory);
-                        const targetDataFilePath = path.join(targetCategoryPath, 'data.json');
-                        
-                        // 确保目标分类存在
-                        if (!fs.existsSync(targetCategoryPath)) {
-                            fs.mkdirSync(targetCategoryPath, { recursive: true });
-                        }
-                        
-                        // 读取目标分类数据
-                        let targetCategoryData = { category: targetCategory, resources: {} };
-                        if (fs.existsSync(targetDataFilePath)) {
-                            const targetDataContent = await fsPromises.readFile(targetDataFilePath, 'utf8');
-                            targetCategoryData = JSON.parse(targetDataContent);
-                        }
-                        
-                        // 移动资源
-                        targetCategoryData.resources[id] = resource;
-                        delete categoryData.resources[id];
-                        
-                        // 保存两个分类的数据
-                        await fsPromises.writeFile(targetDataFilePath, JSON.stringify(targetCategoryData, null, 2), 'utf8');
-                        await fsPromises.writeFile(dataFilePath, JSON.stringify(categoryData, null, 2), 'utf8');
-                        
-                        results.success.push({ 
-                            category, 
-                            id, 
-                            action: 'moved',
-                            targetCategory 
-                        });
-                        break;
-                        
-                    case 'update':
-                        // 批量更新资源
-                        const updates = options.updates || {};
-                        const updatedResource = { ...resource, ...updates };
-                        categoryData.resources[id] = updatedResource;
-                        await fsPromises.writeFile(dataFilePath, JSON.stringify(categoryData, null, 2), 'utf8');
-                        results.success.push({ category, id, action: 'updated' });
-                        break;
-                        
-                    case 'tag':
-                        // 批量添加标签
-                        const newTags = options.tags || [];
-                        if (newTags.length > 0) {
-                            const currentTags = resource.tags || [];
-                            const updatedTags = [...new Set([...currentTags, ...newTags])];
-                            categoryData.resources[id] = {
-                                ...resource,
-                                tags: updatedTags
-                            };
-                            await fsPromises.writeFile(dataFilePath, JSON.stringify(categoryData, null, 2), 'utf8');
-                            results.success.push({ category, id, action: 'tagged', tags: newTags });
-                        }
-                        break;
-                        
-                    case 'export':
-                        // 导出资源（返回资源数据）
-                        results.success.push({ 
-                            category, 
-                            id, 
-                            action: 'exported',
-                            data: resource 
-                        });
-                        break;
-                        
-                    case 'duplicate':
-                        // 复制资源到新分类
-                        const duplicateTargetCategory = options.targetCategory;
-                        const namingRule = options.namingRule || 'copy';
-                        let newId = id;
-                        
-                        // 根据命名规则生成新的ID
-                        if (namingRule === 'copy') {
-                            newId = `${id}_副本`;
-                        } else if (namingRule === 'timestamp') {
-                            const timestamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-                            newId = `${id}_${timestamp}`;
-                        } else if (namingRule === 'custom') {
-                            const customPrefix = options.customPrefix || '';
-                            newId = `${customPrefix}${id}`;
-                        }
-                        
-                        if (!duplicateTargetCategory) {
-                            results.failed.push({
-                                category,
-                                id,
-                                error: '缺少目标分类信息'
-                            });
-                            continue;
-                        }
-                        
-                        const duplicateTargetCategoryPath = path.join(knowledgeDir, duplicateTargetCategory);
-                        const duplicateTargetDataFilePath = path.join(duplicateTargetCategoryPath, 'data.json');
-                        
-                        // 确保目标分类存在
-                        if (!fs.existsSync(duplicateTargetCategoryPath)) {
-                            fs.mkdirSync(duplicateTargetCategoryPath, { recursive: true });
-                        }
-                        
-                        // 读取目标分类数据
-                        let duplicateTargetCategoryData = { category: duplicateTargetCategory, resources: {} };
-                        if (fs.existsSync(duplicateTargetDataFilePath)) {
-                            const duplicateTargetDataContent = await fsPromises.readFile(duplicateTargetDataFilePath, 'utf8');
-                            duplicateTargetCategoryData = JSON.parse(duplicateTargetDataContent);
-                        }
-                        
-                        // 复制资源，更新ID和时间戳
-                        const duplicatedResource = {
-                            ...resource,
-                            id: newId,
-                            title: resource.title,
-                            createdAt: new Date().toISOString(),
-                            updatedAt: new Date().toISOString()
-                        };
-                        
-                        duplicateTargetCategoryData.resources[newId] = duplicatedResource;
-                        
-                        // 保存目标分类的数据
-                        await fsPromises.writeFile(duplicateTargetDataFilePath, JSON.stringify(duplicateTargetCategoryData, null, 2), 'utf8');
-                        
-                        results.success.push({ 
-                            category, 
-                            id, 
-                            action: 'duplicated',
-                            targetCategory: duplicateTargetCategory,
-                            newId: newId
-                        });
-                        break;
-                        
-                    default:
-                        results.failed.push({
-                            category,
-                            id,
-                            error: `不支持的操作类型: ${action}`
-                        });
-                }
-                
-            } catch (error) {
-                results.failed.push({
-                    category,
-                    id,
-                    error: error.message
-                });
-            }
-        }
-        
-        res.json({
-            success: true,
-            action,
-            results,
-            summary: {
-                total: results.total,
-                success: results.success.length,
-                failed: results.failed.length
-            }
-        });
-        
-    } catch (error) {
-        console.error('批量操作失败:', error);
-        res.status(500).json({ 
-            success: false, 
-            error: '批量操作失败: ' + error.message 
-        });
-    }
-});
-
-// 获取批量操作进度
-app.get('/api/resources/batch/progress/:batchId', (req, res) => {
-    const { batchId } = req.params;
-    // 这里可以实现进度跟踪功能
-    res.json({
-        success: true,
-        batchId,
-        progress: 100,
-        status: 'completed'
-    });
-});
+// 批量操作API已通过代理转发到独立资源服务器
 
 // Socket.IO 实时通信
 io.on('connection', (socket) => {

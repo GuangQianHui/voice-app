@@ -1,0 +1,113 @@
+name: CI/CD Pipeline
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main]
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+
+    strategy:
+      matrix:
+        node-version: [18.x, 20.x]
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Use Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Install resource server dependencies
+        run: |
+          cd resources-server
+          npm ci
+
+      - name: Run security audit
+        run: |
+          npm audit --audit-level=moderate
+          cd resources-server
+          npm audit --audit-level=moderate
+
+      - name: Check for vulnerabilities
+        run: |
+          npm audit --audit-level=high
+          cd resources-server
+          npm audit --audit-level=high
+
+      - name: Run linting (if available)
+        run: |
+          if [ -f "package.json" ] && grep -q "lint" package.json; then
+            npm run lint
+          fi
+
+      - name: Run tests (if available)
+        run: |
+          if [ -f "package.json" ] && grep -q "test" package.json; then
+            npm test
+          fi
+
+  build:
+    needs: test
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Use Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "18.x"
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Build project (if build script exists)
+        run: |
+          if [ -f "package.json" ] && grep -q "build" package.json; then
+            npm run build
+          fi
+
+      - name: Create release
+        uses: actions/create-release@v1
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          tag_name: v${{ github.run_number }}
+          release_name: Release v${{ github.run_number }}
+          body: |
+            Automated release for commit ${{ github.sha }}
+
+            Changes in this release:
+            - Automated build and test
+            - Security audit passed
+            - All tests passed
+          draft: false
+          prerelease: false
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    if: github.ref == 'refs/heads/main'
+
+    steps:
+      - name: Deploy to production
+        run: |
+          echo "Deployment would happen here"
+          echo "This is a placeholder for actual deployment logic"
+
+      - name: Notify deployment
+        run: |
+          echo "Deployment notification would be sent here"
